@@ -23,7 +23,7 @@ print_usage() {
   echo "环境:"
   echo "  env            按 .fa-env.toml 的 backend 创建环境"
   echo "  install        按 .fa-env.toml 的 backend 安装；可用 --conda / --uv 临时指定"
-  echo "  install-xrobotoolkit-pc-service  安装官方 XRoboToolkit-PC-Service deb（按 arch / Ubuntu 版本下载）"
+  echo "  install-xrobotoolkit-pc-service  安装官方 PC Service deb（默认挂钩 USB reverse；可用 --no-usb-helper）"
   echo "  install-xrobotoolkit  安装 PC Service（若未装）+ PyPI xrobotoolkit-sdk>=1.1.0"
   echo "  set-backend    修改 .fa-env.toml 中 backend（run.sh 读取）"
   echo "  install-uv     安装 uv 包管理器（https://astral.sh/uv/）"
@@ -279,17 +279,208 @@ xrobotoolkit_pc_service_installed() {
   return 1
 }
 
+# Host-side USB assist for Quest / Pico community (adb reverse -> 127.0.0.1:63901).
+# Hooks official runService/run2D/run3D so starting PC Service is enough.
+# Best-effort; Wi-Fi / Pico 4UE unaffected unless the app uses loopback.
+install_xrobotoolkit_usb_helper() {
+  local vr_dir="$ROOT_DIR/vr_pose_publisher"
+  local pcs_dir="/opt/apps/roboticsservice"
+  local hook="$pcs_dir/xrt_adb_reverse_hook.sh"
+  local skip="${XRT_NO_USB_HELPER:-0}"
+  local f marker="# XRT_ADB_REVERSE_HOOK"
+
+  if [[ "$skip" == "1" ]]; then
+    echo ">>> 跳过 USB/adb reverse 辅助（XRT_NO_USB_HELPER=1）。"
+    return 0
+  fi
+
+  echo ">>> 安装 USB/adb reverse 辅助（随 PC Service 启动；Wi‑Fi / 4UE 可忽略）"
+
+  if ! command -v adb >/dev/null 2>&1; then
+    echo ">>> 未检测到 adb，尝试: sudo apt-get install -y android-tools-adb"
+    if ! sudo apt-get install -y android-tools-adb; then
+      echo ">>> 警告: adb 安装失败；有线 Prefer USB 将不可用，直至手动安装 android-tools-adb。"
+      return 0
+    fi
+  else
+    echo ">>> 已有 adb: $(command -v adb)"
+  fi
+
+  if [[ ! -d "$pcs_dir" ]]; then
+    echo ">>> 未找到 $pcs_dir，跳过 hook（请先安装 PC Service deb）。"
+    return 0
+  fi
+
+  # USB tunnels helper: --once applies now; default watches (survives replug).
+  # No sudo needed at runtime — only root was used to install under /opt.
+  sudo tee "$hook" >/dev/null <<'HOOK'
+#!/usr/bin/env bash
+# Pico-community / Quest Prefer-USB tunnels (no sudo):
+#   reverse 63901  pose / PC Service
+#   reverse 13579  camera commands
+#   forward 12345  H.264 video
+set -u
+SERIAL="${XRT_ADB_SERIAL:-}"
+# Per-uid paths: a root-owned /tmp/xrt-adb-reverse.log would block fiveages
+# redirects and skip the adb commands entirely.
+UID_TAG="${UID:-$(id -u)}"
+LOCK="${XRT_ADB_REVERSE_LOCK:-/tmp/xrt-adb-reverse-${UID_TAG}.lock}"
+PIDFILE="${XRT_ADB_REVERSE_PID:-/tmp/xrt-adb-reverse-${UID_TAG}.pid}"
+LOG="${XRT_ADB_REVERSE_LOG:-/tmp/xrt-adb-reverse-${UID_TAG}.log}"
+ONCE=0
+[[ "${1:-}" == "--once" ]] && ONCE=1
+
+log() { echo "$(date -Is) $*" >>"$LOG" 2>/dev/null || true; }
+
+pick_serial() {
+  local devs d
+  mapfile -t devs < <(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+  if [[ -n "$SERIAL" ]]; then
+    for d in "${devs[@]:-}"; do [[ "$d" == "$SERIAL" ]] && { echo "$d"; return 0; }; done
+    return 1
+  fi
+  if [[ "${#devs[@]}" -eq 1 ]]; then
+    echo "${devs[0]}"
+    return 0
+  fi
+  return 1
+}
+
+apply_tunnels() {
+  local target
+  if ! command -v adb >/dev/null 2>&1; then
+    log "adb missing"
+    return 1
+  fi
+  if ! target="$(pick_serial)"; then
+    log "no single authorized adb device (set XRT_ADB_SERIAL if multiple)"
+    return 1
+  fi
+  # Idempotent: existing reverse is OK (adb may print "Address already in use").
+  # Never bind stdout to a possibly-unwritable log — that would skip adb entirely.
+  adb -s "$target" reverse tcp:63901 tcp:63901 >/dev/null 2>&1 || true
+  adb -s "$target" reverse tcp:13579 tcp:13579 >/dev/null 2>&1 || true
+  adb -s "$target" forward tcp:12345 tcp:12345 >/dev/null 2>&1 || true
+  if adb -s "$target" reverse --list 2>/dev/null | grep -q 'tcp:63901'; then
+    log "ok serial=$target reverse=63901,13579 forward=12345"
+    return 0
+  fi
+  log "fail serial=$target (no tcp:63901 in reverse --list)"
+  return 1
+}
+
+if [[ "$ONCE" -eq 1 ]]; then
+  apply_tunnels
+  exit $?
+fi
+
+# Watcher: take over stale lock (previous hook died).
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  oldpid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if [[ -n "${oldpid:-}" ]] && kill -0 "$oldpid" 2>/dev/null; then
+    log "watcher already running pid=$oldpid"
+    exit 0
+  fi
+  flock 9 || exit 0
+fi
+echo $$ >"$PIDFILE"
+log "watch start pid=$$"
+apply_tunnels || true
+while true; do
+  apply_tunnels || true
+  sleep 2
+done
+HOOK
+  sudo chmod +x "$hook"
+
+  # Wrap launchers: sync --once (so Connect works immediately), then watch.
+  # Clean vendor if polluted by an older in-place inject.
+  for f in runService.sh run2D.sh run3D.sh; do
+    local path="$pcs_dir/$f"
+    local vendor="$pcs_dir/${f}.xrt-vendor"
+    if [[ ! -f "$path" ]]; then
+      continue
+    fi
+
+    # Build/refresh a clean vendor (official body only).
+    if sudo grep -qF "$marker" "$path" 2>/dev/null && [[ -f "$vendor" ]] \
+      && ! sudo grep -qF 'xrt_adb_reverse_hook' "$vendor" 2>/dev/null; then
+      # Wrapper + clean vendor already in place — still refresh wrapper for --once.
+      :
+    else
+      if sudo grep -qF "$marker" "$path" 2>/dev/null && [[ -f "$vendor" ]]; then
+        src="$vendor"
+      else
+        src="$path"
+      fi
+      # Strip any previous hook lines, keep official launcher body.
+      sudo sed -e '/XRT_ADB_REVERSE_HOOK/d' \
+        -e '/xrt_adb_reverse_hook/d' \
+        "$src" | sudo tee "$vendor" >/dev/null
+      sudo chmod +x "$vendor"
+    fi
+
+    sudo tee "$path" >/dev/null <<EOF
+#!/usr/bin/env bash
+${marker}
+# Auto USB tunnels. No sudo. Wi-Fi / Pico 4UE can ignore.
+DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+HOOK="\$DIR/xrt_adb_reverse_hook.sh"
+if [[ -x "\$HOOK" ]]; then
+  # Blocking once so reverse exists before Service clients connect.
+  "\$HOOK" --once >/dev/null 2>&1 || true
+  nohup "\$HOOK" >/dev/null 2>&1 &
+fi
+exec bash "\$DIR/${f}.xrt-vendor" "\$@"
+EOF
+    sudo chmod +x "$path"
+
+    if sudo grep -qF "$marker" "$path" 2>/dev/null && [[ -f "$vendor" ]]; then
+      echo ">>> 已挂钩: $f（先 --once reverse，再后台 watch）"
+    else
+      echo ">>> 警告: 挂钩 $f 失败" >&2
+    fi
+  done
+
+  if [[ -f "$vr_dir/scripts/adb_reverse_teleop.sh" ]]; then
+    chmod +x "$vr_dir/scripts/adb_reverse_teleop.sh" 2>/dev/null || true
+  fi
+
+  # Drop root-owned legacy log that blocked non-root redirects.
+  if [[ -f /tmp/xrt-adb-reverse.log ]] && [[ ! -w /tmp/xrt-adb-reverse.log ]]; then
+    sudo rm -f /tmp/xrt-adb-reverse.log 2>/dev/null || true
+  fi
+
+  # Apply now (covers "Service already running" after init). No sudo at runtime.
+  if [[ -x "$hook" ]]; then
+    if "$hook" --once; then
+      echo ">>> reverse 已生效（adb reverse --list 应含 tcp:63901）"
+    else
+      echo ">>> 警告: 当前无可用 adb 设备，插上头显授权后再跑: $hook --once"
+    fi
+    nohup "$hook" >/dev/null 2>&1 &
+    echo ">>> watch 已后台运行 pid $!"
+  fi
+
+  echo ">>> 日常: bash /opt/apps/roboticsservice/runService.sh（无需 sudo，不必再手动 reverse）"
+  echo ">>> 或: ./run.sh vr-xrt-service   （已运行也会补 reverse）"
+  echo ">>> 校验: adb reverse --list | grep 63901"
+  echo ">>> 兜底: $vr_dir/scripts/adb_reverse_teleop.sh"
+}
+
 install_xrobotoolkit_pc_service() {
   local vr_dir="$ROOT_DIR/vr_pose_publisher"
   local deb_dir="$vr_dir/dependencies/debs"
-  local os_ver deb_name deb_url deb_path arch force=0
+  local os_ver deb_name deb_url deb_path arch force=0 no_usb_helper=0
   local arg
 
   for arg in "$@"; do
     case "$arg" in
       --force) force=1 ;;
+      --no-usb-helper) no_usb_helper=1 ;;
       *)
-        echo "未知参数: $arg（支持 --force）"
+        echo "未知参数: $arg（支持 --force、--no-usb-helper）"
         exit 1
         ;;
     esac
@@ -302,10 +493,15 @@ install_xrobotoolkit_pc_service() {
   fi
 
   if [[ "$force" -eq 0 ]] && xrobotoolkit_pc_service_installed; then
-  echo ">>> 检测到 XRoboToolkit PC Service 已安装（/opt/apps/roboticsservice 或 dpkg），跳过。"
-  echo ">>> 启动（推荐）: 应用菜单打开 XRoboToolkit-PC-Service"
-  echo ">>> 命令行备选: /opt/apps/roboticsservice/runService.sh"
-  echo ">>> 强制重装: $0 install-xrobotoolkit-pc-service --force"
+    echo ">>> 检测到 XRoboToolkit PC Service 已安装（/opt/apps/roboticsservice 或 dpkg），跳过 deb。"
+    echo ">>> 启动（推荐）: 应用菜单打开 XRoboToolkit-PC-Service"
+    echo ">>> 命令行备选: /opt/apps/roboticsservice/runService.sh"
+    echo ">>> 强制重装: $0 install-xrobotoolkit-pc-service --force"
+    if [[ "$no_usb_helper" -eq 0 ]]; then
+      install_xrobotoolkit_usb_helper
+    else
+      echo ">>> 已指定 --no-usb-helper，跳过 USB 辅助。"
+    fi
     return 0
   fi
 
@@ -387,16 +583,35 @@ install_xrobotoolkit_pc_service() {
   echo ">>> 启动（推荐）: 应用菜单打开 XRoboToolkit-PC-Service"
   echo ">>> 命令行备选: /opt/apps/roboticsservice/runService.sh"
   echo ">>> 头显端需安装 XRoboToolkit APK（adb install -g ...），见 README。"
+
+  if [[ "$no_usb_helper" -eq 0 ]]; then
+    install_xrobotoolkit_usb_helper
+  else
+    echo ">>> 已指定 --no-usb-helper，跳过 USB 辅助。"
+  fi
 }
 
 install_xrobotoolkit() {
   local vr_dir="$ROOT_DIR/vr_pose_publisher"
   local setup_script="$vr_dir/setup_xrobotoolkit.sh"
+  local pcs_args=()
+  local arg
 
   fa_env_load_config "$ROOT_DIR"
   if [[ -n "$INSTALL_BACKEND_OVERRIDE" ]]; then
     FA_ENV_BACKEND="$INSTALL_BACKEND_OVERRIDE"
   fi
+
+  for arg in "$@"; do
+    case "$arg" in
+      --conda|--uv) ;; # handled by caller / INSTALL_BACKEND_OVERRIDE
+      --force|--no-usb-helper) pcs_args+=("$arg") ;;
+      *)
+        echo "未知参数: $arg（支持 --conda/--uv/--force/--no-usb-helper）"
+        exit 1
+        ;;
+    esac
+  done
 
   if [[ ! -d "$vr_dir" ]]; then
     echo "未找到目录: $vr_dir"
@@ -408,8 +623,8 @@ install_xrobotoolkit() {
     exit 1
   fi
 
-  # PC Service is required at runtime; install deb first when missing.
-  install_xrobotoolkit_pc_service
+  # PC Service is required at runtime; install deb (+ USB helper) first when missing.
+  install_xrobotoolkit_pc_service "${pcs_args[@]+"${pcs_args[@]}"}"
 
   echo ">>> 使用 backend=$FA_ENV_BACKEND 安装 XRoboToolkit Python SDK（PyPI xrobotoolkit-sdk）"
   echo ">>> 安装脚本: $setup_script"
@@ -609,7 +824,7 @@ interactive_menu() {
   echo "  [环境与安装]"
   echo "    3) 按当前 backend 创建环境"
   echo "    4) 安装 interface / viser / vr / hand"
-  echo "    5) 安装 XRoboToolkit PC Service（官方 deb）"
+  echo "    5) 安装 XRoboToolkit PC Service（官方 deb；默认启动即 USB reverse）"
   echo "    6) 安装 XRoboToolkit SDK（VR XRT 后端，含 PC Service 检测）"
   echo
   echo "  [一键执行]"
