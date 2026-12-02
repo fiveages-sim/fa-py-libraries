@@ -448,10 +448,10 @@ install_ros_image_deps() {
       python -m pip install "$req"
     fi
   )
-  echo ">>> 完成。用法："
-  echo "    ./run.sh vr-xrt                      启动时会询问是否启用并选择图像话题"
-  echo "    XR_IMAGE_TOPIC=auto ./run.sh vr-xrt  自动搜索 RGB 话题（跳过询问）"
+  echo ">>> 完成。视频传输仅限命令行显式启用（交互菜单不询问）："
+  echo "    XR_IMAGE_TOPIC=auto ./run.sh vr-xrt              自动搜索 RGB 话题"
   echo "    XR_IMAGE_TOPIC=/head_camera/rgb ./run.sh vr-xrt  直接指定话题"
+  echo "    双目：XR_IMAGE_TOPIC_RIGHT=/右眼话题 ./run.sh vr-xrt"
 }
 
 configure_ros2_workspace_source() {

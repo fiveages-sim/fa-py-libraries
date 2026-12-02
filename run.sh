@@ -52,7 +52,9 @@ usage() {
   echo "                           wrist=光学腕 6DoF 控臂；可选手型（含无手）"
   echo "                           例: ./run.sh vr-xrt wrist"
   echo "                               ./run.sh vr-xrt wrist --no-hands   # 仅腕，不启灵巧手"
-  echo "                           启动时可选启用图像视频传输（送进头显 Remote Vision）"
+  echo "                           图像视频传输仅限命令行显式启用（交互菜单不询问），如:"
+  echo "                             XR_IMAGE_TOPIC=auto ./run.sh vr-xrt wrist"
+  echo "                             依赖: ./init.sh install-video"
   echo "  vr-xrt-service [start]   启动 XRoboToolkit PC Service（runService.sh）"
   echo "  vr-xrt-service stop      关闭 XRoboToolkit PC Service"
   echo "  vr-update                临时发右摇杆 UPDATE（controller_state=4；非 OCS2 无效）"
@@ -179,7 +181,7 @@ ensure_zenoh_router() {
 
 # 启动任何 ROS 节点前统一准备：Python 环境（顺带 source ROS2）+ Zenoh router。
 # 放在这一层的原因：ros2 命令要等 fa_env_activate 之后才在 PATH 里，
-# 而视频话题枚举（list_image_topics_menu）等子进程同样依赖 router。
+# 而视频桥子进程等同样依赖 router。
 ensure_ros_env() {
   ensure_python_env
   ensure_zenoh_router
@@ -218,149 +220,50 @@ run_vr_launch() {
 # -----------------------------------------------------------------------------
 # ROS 图像 → 头显 Remote Vision（XRoboToolkit）
 # -----------------------------------------------------------------------------
-# 图像推流已整合进 vr-xrt（XRTargetNode 拉起的独立视频子进程），
-# 不再提供独立入口；启动 vr-xrt 时会询问是否启用并选择话题。
-
-# -----------------------------------------------------------------------------
-# 启动 vr-xrt 前的视频传输询问（是否启用 + 图像话题）
-# -----------------------------------------------------------------------------
-
-# 列出检测到的 RGB 图像话题（编号清单）。
-# 复用节点侧的排序逻辑（xr_video_bridge.image_topics_menu_lines），
-# 保证这里显示的编号与节点自动搜索时的优先级一致。
+# 图像推流已整合进 vr-xrt（XRTargetNode 拉起的独立视频子进程），不再有独立入口。
+# 视频传输只能通过命令行显式启用（交互菜单不询问，也不会自动开启）：
 #
-# 结果同时缓存在 IMAGE_TOPICS_MENU：每次枚举都要另起一个 rclpy 进程等话题发现，
-# 若显示与取编号分别枚举一次，不仅慢，还可能因两次看到的 ROS 图不同而错位。
-IMAGE_TOPICS_MENU=""
-list_image_topics_menu() {
-  local script_path="$ROOT_DIR/vr_pose_publisher/launch_xrobotoolkit.py"
-  if ! IMAGE_TOPICS_MENU="$(python "$script_path" --list-image-topics 2>/dev/null)"; then
-    IMAGE_TOPICS_MENU=""
-    echo ">>> 话题枚举失败（仿真未启动？）"
-    return 1
-  fi
-  if [[ -z "$IMAGE_TOPICS_MENU" ]]; then
-    echo ">>> 未发现 sensor_msgs/msg/Image 话题；可稍后重试，或直接输入 / 开头的话题名"
-  else
-    printf '%s\n' "$IMAGE_TOPICS_MENU"
-  fi
+#   XR_IMAGE_TOPIC=auto ./run.sh vr-xrt wrist
+#   XR_IMAGE_TOPIC=/cam/left XR_IMAGE_TOPIC_RIGHT=/cam/right ./run.sh vr-xrt
+#   ./run.sh vr-xrt wrist --video-topic /head_camera/rgb
+#
+# 未显式指定时视频桥不启动，vr-xrt 只跑姿态遥操。
+
+# 命令行是否显式请求视频传输（环境变量或透传给节点的 --video-topic）。
+vr_video_requested() {
+  local arg value
+  # --no-video 显式关闭，优先级最高
+  for arg in "$@"; do
+    [[ "$arg" == "--no-video" ]] && return 1
+  done
+  # 与节点侧一致：空串 / 纯空白都视作未设置
+  value="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
+  [[ -n "${value//[[:space:]]/}" ]] && return 0
+  for arg in "$@"; do
+    case "$arg" in
+      --video-topic|--video-topic=*) return 0 ;;
+    esac
+  done
+  return 1
 }
 
-# 询问是否启用视频传输并选择图像话题，结果 export 到 XR_IMAGE_TOPIC。
-#
-# 跳过询问的情形（直接沿用环境变量，避免破坏自动化/管道用法）：
-#   * XR_IMAGE_TOPIC / VR_IMAGE_TOPIC 已设置（显式意图优先）
-#   * stdin 不是终端（CI、后台任务、管道）
-prompt_vr_video_topic() {
-  # 已由环境变量指定 → 不再打扰用户
-  if [[ -n "${XR_IMAGE_TOPIC:-}" || -n "${VR_IMAGE_TOPIC:-}" ]]; then
-    echo ">>> 视频传输话题已由环境变量指定: ${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC}}"
-    if [[ -n "${XR_IMAGE_TOPIC_RIGHT:-}" || -n "${VR_IMAGE_TOPIC_RIGHT:-}" ]]; then
-      echo ">>> 右眼话题已由环境变量指定: ${XR_IMAGE_TOPIC_RIGHT:-${VR_IMAGE_TOPIC_RIGHT}}（双目沉浸式全景）"
+# 命令行启用视频传输时打印左/右眼话题并检查编码依赖；不提示、不读取输入。
+announce_vr_video_topic() {
+  vr_video_requested "$@" || return 0
+  local left="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
+  local right="${XR_IMAGE_TOPIC_RIGHT:-${VR_IMAGE_TOPIC_RIGHT:-}}"
+  if [[ -n "$left" ]]; then
+    if [[ -n "$right" ]]; then
+      echo ">>> 图像视频传输已启用: 左眼=$left 右眼=$right（双目沉浸式全景）"
+    else
+      echo ">>> 图像视频传输已启用: 话题=$left"
     fi
-    return 0
-  fi
-  if [[ ! -t 0 ]]; then
-    echo ">>> 非交互终端，跳过视频传输询问（如需启用请设置 XR_IMAGE_TOPIC=/话题名）"
-    return 0
-  fi
-
-  local answer=""
-  read -r -p ">>> 是否启用图像视频传输（送进头显 Remote Vision）? [y/N]: " answer || return 0
-  case "${answer,,}" in
-    y|yes) ;;
-    *) echo ">>> 已跳过图像视频传输"; return 0 ;;
-  esac
-
-  echo
-  echo ">>> 正在检测可用图像话题..."
-  list_image_topics_menu
-  echo
-  echo ">>> 输入编号 / auto / 以 / 开头的话题名（留空=自动搜索）；"
-  echo ">>> 双目全景则填两个值、用空格隔开（第一个=左眼，第二个=右眼），例如: 1 2"
-  echo ">>> 两路也可以填同一个（单路相机 → 伪立体全景，两眼画面相同）"
-  echo
-
-  # 一次输入解析出左眼/右眼：两个值用空格隔开（第一个=左眼，第二个=右眼），
-  # 只给一个值即单目（平面）。
-  local -a choices=() topics=()
-  local attempts=0
-  while (( attempts < 3 )); do
-    # EOF（Ctrl-D / 输入被重定向）视作放弃选择，跳过而非中断整个脚本
-    read -r -p ">>> 选择图像话题: " -a choices || return 0
-
-    if (( ${#choices[@]} == 0 )); then
-      topics=("auto")
-      break
-    fi
-    if (( ${#choices[@]} > 2 )); then
-      echo ">>> 最多输入两个话题（左眼 右眼）: ${choices[*]}"
-      attempts=$((attempts + 1))
-      continue
-    fi
-
-    # 逐个解析：编号 → 取清单里的第 N 项（用缓存清单，不重新枚举）
-    local -a resolved=()
-    local invalid="" token name
-    for token in "${choices[@]}"; do
-      name=""
-      if [[ "$token" =~ ^[0-9]+$ ]]; then
-        # 清单格式为 "  [N] /topic/name"
-        name="$(printf '%s\n' "$IMAGE_TOPICS_MENU" \
-          | sed -n "s/^[[:space:]]*\[\(${token}\)\][[:space:]]*\(.*\)$/\2/p" | head -n1)"
-        if [[ -z "$name" ]]; then
-          invalid="无效编号: $token（请在上面的清单范围内，或直接输入 / 开头的话题名）"
-          break
-        fi
-      elif [[ "$token" == /* || "$token" == "auto" ]]; then
-        name="$token"
-      else
-        invalid="无效输入: $token（需为编号、auto，或以 / 开头的话题名）"
-        break
-      fi
-      resolved+=("$name")
-    done
-
-    if [[ -n "$invalid" ]]; then
-      echo ">>> $invalid"
-      attempts=$((attempts + 1))
-      continue
-    fi
-    topics=("${resolved[@]}")
-    break
-  done
-
-  if (( ${#topics[@]} == 0 )); then
-    echo ">>> 多次输入无效，已跳过图像视频传输"
-    return 0
-  fi
-
-  # 左右眼同名是合法配置：同一路图像同时喂两眼（伪立体全景），单路相机也能进沉浸式；
-  # auto auto 表示左右眼各自自动搜索（右眼会自动排除左眼话题）
-  if (( ${#topics[@]} == 2 )) && [[ "${topics[0]}" != "auto" ]] && [[ "${topics[0]}" == "${topics[1]}" ]]; then
-    echo ">>> 左右眼使用同一话题（${topics[0]}）：按伪立体全景处理（两眼内容相同）"
-  fi
-
-  export XR_IMAGE_TOPIC="${topics[0]}"
-  if (( ${#topics[@]} == 2 )); then
-    export XR_IMAGE_TOPIC_RIGHT="${topics[1]}"
+  else
+    echo ">>> 图像视频传输已启用（话题由 --video-topic 指定）"
   fi
   if ! python -c "import av" >/dev/null 2>&1; then
     echo ">>> ⚠️  未检测到 PyAV（图像编码依赖），视频传输将无法推流"
     echo ">>>     请先运行: ./init.sh install-video"
-  fi
-  echo ">>> 已启用图像视频传输: XR_IMAGE_TOPIC=${topics[0]}"
-  if [[ -n "${XR_IMAGE_TOPIC_RIGHT:-}" ]]; then
-    local eye_pair="左眼=$XR_IMAGE_TOPIC 右眼=$XR_IMAGE_TOPIC_RIGHT"
-    # 注意排除 auto：auto auto 表示两路各自自动搜索，不是同源
-    if [[ "$XR_IMAGE_TOPIC" != "auto" && "$XR_IMAGE_TOPIC_RIGHT" == "$XR_IMAGE_TOPIC" ]]; then
-      eye_pair="左右眼同源=$XR_IMAGE_TOPIC（伪立体）"
-    fi
-    echo ">>> 双目全景: $eye_pair（每眼适配默认填黑，可用 XR_IMAGE_EYE_FIT 调整）"
-    echo ">>> 头显: XRoboToolkit App → Remote Vision → 视频源选 PANORAMA_SBS_2560x640（需含全景能力的 App）"
-    echo ">>>       → Listen → 输入本机 IP；头显版本过低时会报错，并自动回退为平面左右分屏"
-  else
-    echo ">>> 头显: XRoboToolkit App → Remote Vision → 视频源选 ZEDMINI → Listen → 输入本机 IP"
   fi
 }
 
@@ -476,8 +379,8 @@ run_vr_xrt_launch() {
     echo ">>> 或从应用菜单打开 XRoboToolkit-PC-Service"
   fi
 
-  # 询问是否启用图像视频传输（已在环境变量里指定则直接沿用）
-  prompt_vr_video_topic
+  # 视频传输只能在命令行显式启用：这里只提示状态并检查依赖，不询问用户。
+  announce_vr_video_topic "$@"
 
   if [[ $# -eq 0 ]]; then
     echo ">>> 启动 vr pose launch (XRoboToolkit)"

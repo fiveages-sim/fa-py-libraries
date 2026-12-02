@@ -120,7 +120,7 @@ command:
 | 可视化 | `viser` | 启动 ros2-viser |
 | VR 遥操 | `vr` | vr_pose_publisher（Vuer/WebXR） |
 | VR 遥操 | `vr-hand` | 交互选手型后启动手部遥操（光学腕 + 灵巧手） |
-| VR 遥操 | `vr-xrt [controller\|wrist]` | XRoboToolkit：`controller`=手柄+夹爪；`wrist`=光学腕+灵巧手（可 `--no-hands`）；启动时会询问是否启用图像视频传输并选择话题 |
+| VR 遥操 | `vr-xrt [controller\|wrist]` | XRoboToolkit：`controller`=手柄+夹爪；`wrist`=光学腕+灵巧手（可 `--no-hands`）；图像视频传输需在命令行用 `XR_IMAGE_TOPIC` 显式启用（交互菜单不询问） |
 | VR 遥操 | `vr-xrt-service [start\|stop]` | 启动 / 关闭 XRoboToolkit PC Service |
 | VR 辅助 | `vr-update` | 临时发右摇杆 UPDATE（`controller_state=4`；须已 OCS2） |
 | VR 辅助 | `vr-ocs2` | 临时发 OCS2（`/fsm_command=3`，无脚踏板时用） |
@@ -202,16 +202,21 @@ Remote Vision** 面板。基于官方 `XRoboToolkit-Orin-Video-Sender` 的 H.264
 # 安装编码依赖（PyAV，自带 ffmpeg/libx264）
 ./init.sh install-video
 
-# 启动 vr-xrt，命令行会询问「是否启用图像视频传输」
-./run.sh vr-xrt
-#   -> 回答 y 后列出检测到的 RGB 图像话题
-#      输入编号选中，或直接输入以 / 开头的话题名；留空 = 自动搜索
-
-# 跳过询问（CI、管道、后台任务）：用环境变量直接指定
+# 视频传输只能通过命令行显式启用：交互菜单不会询问，未设置时只跑姿态遥操
 XR_IMAGE_TOPIC=auto ./run.sh vr-xrt                # 自动搜索 RGB 话题
 XR_IMAGE_TOPIC=/head_camera/rgb ./run.sh vr-xrt    # 直接指定话题
 XR_IMAGE_TOPIC= ./run.sh vr-xrt                    # 留空 = 不启用
+
+# 双目沉浸式全景：再给一路右眼话题（两路可同名做伪立体）
+XR_IMAGE_TOPIC=/cam/left XR_IMAGE_TOPIC_RIGHT=/cam/right ./run.sh vr-xrt
+XR_IMAGE_TOPIC=auto XR_IMAGE_TOPIC_RIGHT=auto ./run.sh vr-xrt
+
+# 不确定话题名时，先列出候选（编号仅用于人工查看，启动时直接写话题名）
+python vr_pose_publisher/launch_xrobotoolkit.py --list-image-topics
 ```
+
+也可把节点参数直接透传：`./run.sh vr-xrt wrist --video-topic /head_camera/rgb`
+（`--video-topic-right` 开启双目，`--no-video` 强制关闭）。
 
 图像桥由 `XRTargetNode` 拉起的**独立子进程**承载，图像订阅、H.264 编码、TCP
 推流全在子进程内完成：视频链路的崩溃或卡顿不会影响 `/teleop/*` 姿态发布，
@@ -219,7 +224,9 @@ XR_IMAGE_TOPIC= ./run.sh vr-xrt                    # 留空 = 不启用
 [`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
 
 头显端：XRoboToolkit App → **Remote Vision** → 视频源选 **ZEDMINI** → **Listen** →
-输入 PC 的 IP → **Confirm**。
+输入 PC 的 IP → **Confirm**。双目沉浸式全景则改选 **PANORAMA_SBS_2560x640**
+（或 `PANORAMA_TOP_BOTTOM_1280x1280` / `PANORAMA_MONO_1280x640`）；头显版本过低时
+会报错并自动回退为平面左右分屏。
 
 无头显时可用模拟客户端验证：
 
@@ -300,7 +307,7 @@ ffplay /tmp/out.h264
 FA_HAND=o6 ./run.sh vr-xrt wrist
 FA_HAND=none ./run.sh vr-xrt wrist
 ./run.sh vr-xrt wrist --no-hands
-XR_IMAGE_TOPIC=auto ./run.sh vr-xrt        # 图像视频传输：自动搜索 RGB 话题
+XR_IMAGE_TOPIC=auto ./run.sh vr-xrt        # 图像视频传输：自动搜索 RGB 话题（仅命令行启用）
 ./run.sh vr-update
 ./run.sh vr-ocs2
 ./run.sh vr-record
