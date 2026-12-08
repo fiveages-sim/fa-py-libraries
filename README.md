@@ -111,44 +111,10 @@ command:
 
 完整白名单与顺畅度旋钮见 [xr_hand_retarget/docs/user/SWITCH.md](xr_hand_retarget/docs/user/SWITCH.md)。
 
-## run.sh 命令
+## 命令入口
 
-不带参数时进入交互菜单；也可直接传入子命令：
+`./run.sh --help` 是启动命令的唯一来源（`run.sh` 的 `usage()`，由 `tests/test_repo_contract.py` 保证文档不重复维护命令表）；不带参数进入交互菜单。
 
-| 分类 | 命令 | 说明 |
-|------|------|------|
-| 可视化 | `viser` | 启动 ros2-viser |
-| VR 遥操 | `vr` | vr_pose_publisher（Vuer/WebXR） |
-| VR 遥操 | `vr-hand` | 交互选手型后启动手部遥操（光学腕 + 灵巧手） |
-| VR 遥操 | `vr-xrt [controller\|wrist]` | XRoboToolkit：`controller`=手柄+夹爪；`wrist`=光学腕+灵巧手（可 `--no-hands`） |
-| VR 遥操 | `vr-xrt-service [start\|stop]` | 启动 / 关闭 XRoboToolkit PC Service |
-| VR 辅助 | `vr-update` | 临时发右摇杆 UPDATE（`controller_state=4`；须已 OCS2） |
-| VR 辅助 | `vr-ocs2` | 临时发 OCS2（`/fsm_command=3`，无脚踏板时用） |
-| VR 录放 | `vr-record [--name 名称]` | 录制 `/teleop/*` 到 ros2 bag |
-| VR 录放 | `vr-playback [选项]` | 回放 bag（`--file` `--rate` `--count`） |
-| VR 录放 | `vr-bag-clean [选项]` | 清理 bag（`--all` `--file`） |
-| 关节录放 | `record` | interface 关节快照录制（JSON） |
-| 关节录放 | `playback [json]` | interface 关节快照回放 |
-| 其他 | `versions` | 查看各子库版本号 |
-
-交互菜单编号：
-
-```
-  [可视化]           1) ros2-viser launch
-  [VR遥操 XRoboToolkit] 2) 手部遥操 (光学腕 + 灵巧手)  — 再选手型并写入 local.yaml
-                     3) 手柄遥操 (controller)
-                     4) 启动 XRoboToolkit PC Service
-                     5) 关闭 XRoboToolkit PC Service
-  [VR遥操 Web]       6) vr pose launch (Vuer/WebXR)
-  [VR遥操 通用]      7) VR 遥操录包
-                     8) VR 遥操回放
-                     9) VR bag 清理
-  [机器人关节录放]   10) interface 录制
-                     11) interface 回放
-  [其他]             12) 查看各库版本号
-```
-
-同一 PC Service 只能有一个 SDK 客户端；跑 `vr-xrt` 时不要另开独立的 `xr_hand_retarget` 进程。
 
 ### XRoboToolkit 后端（可选）
 
@@ -204,45 +170,6 @@ command:
 ```
 
 > 回放仅重放 VR 输入层。手臂是否跟随还取决于 FSM / UPDATE 等控制逻辑，详见 `vr_pose_publisher/README_CN.md`。
-
-## 常用命令
-
-```bash
-# 子模块
-./init.sh submodules
-./init.sh update-submodules-main
-
-# 环境 / 安装
-./init.sh env 3.12
-./init.sh set-backend uv
-./init.sh install
-./init.sh install --uv
-./init.sh install --conda
-./init.sh install-xrobotoolkit-pc-service
-./init.sh install-xrobotoolkit
-./init.sh ros2-workspace          # --all 则 conda+uv 都挂钩
-./init.sh pypi-mirror
-./init.sh uv-mirror
-
-# 启动
-./run.sh
-./run.sh viser
-./run.sh vr
-./run.sh vr-xrt-service
-./run.sh vr-xrt controller
-./run.sh vr-xrt wrist
-FA_HAND=o6 ./run.sh vr-xrt wrist
-FA_HAND=none ./run.sh vr-xrt wrist
-./run.sh vr-xrt wrist --no-hands
-./run.sh vr-update
-./run.sh vr-ocs2
-./run.sh vr-record
-./run.sh vr-playback
-./run.sh vr-bag-clean
-./run.sh record
-./run.sh playback /path/to/record.json
-./run.sh versions
-```
 
 ## 发布打包
 
