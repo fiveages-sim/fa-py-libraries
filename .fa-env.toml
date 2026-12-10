@@ -14,7 +14,3 @@ venv = ".venv"
 # 配置后 run.sh 激活环境时会 source 该工作空间的 install/setup.bash
 # workspace = "~/ros2_ws"
 workspace = "~/ros2_ws"
-
-[xrobotoolkit]
-# 已废弃：SDK 改为从 PyPI 安装 xrobotoolkit-sdk>=1.1.0（./init.sh install-xrobotoolkit）。
-# 旧配置 pybind_dir 不再使用。
