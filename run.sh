@@ -54,6 +54,7 @@ usage() {
   echo "                               ./run.sh vr-xrt wrist --no-hands   # 仅腕，不启灵巧手"
   echo "                           图像视频传输仅限命令行显式启用（交互菜单不询问），如:"
   echo "                             XR_IMAGE_TOPIC=auto ./run.sh vr-xrt wrist"
+  echo "                             XR_STEREO_RIG=configs/local_stereo_rig.yaml ./run.sh vr-xrt wrist"
   echo "                             依赖: ./init.sh install-video"
   echo "  vr-xrt-service [start]   启动 XRoboToolkit PC Service（runService.sh）"
   echo "  vr-xrt-service stop      关闭 XRoboToolkit PC Service"
@@ -239,9 +240,11 @@ vr_video_requested() {
   # 与节点侧一致：空串 / 纯空白都视作未设置
   value="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
   [[ -n "${value//[[:space:]]/}" ]] && return 0
+  value="${XR_STEREO_RIG:-${VR_STEREO_RIG:-}}"
+  [[ -n "${value//[[:space:]]/}" ]] && return 0
   for arg in "$@"; do
     case "$arg" in
-      --video-topic|--video-topic=*) return 0 ;;
+      --video-topic|--video-topic=*|--video-stereo-rig|--video-stereo-rig=*) return 0 ;;
     esac
   done
   return 1
@@ -252,7 +255,22 @@ announce_vr_video_topic() {
   vr_video_requested "$@" || return 0
   local left="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
   local right="${XR_IMAGE_TOPIC_RIGHT:-${VR_IMAGE_TOPIC_RIGHT:-}}"
-  if [[ -n "$left" ]]; then
+  local rig="${XR_STEREO_RIG:-${VR_STEREO_RIG:-}}"
+  local arg cli_topic=0 cli_rig=0
+  # 命令行优先级与节点侧一致：显式参数覆盖环境变量。
+  for arg in "$@"; do
+    case "$arg" in
+      --video-topic|--video-topic=*) cli_topic=1 ;;
+      --video-stereo-rig|--video-stereo-rig=*) cli_rig=1 ;;
+    esac
+  done
+  if [[ "$cli_rig" -eq 1 ]]; then
+    echo ">>> 标定 RGB-D 立体合成已启用（rig 由命令行指定；不发布合成图像话题）"
+  elif [[ "$cli_topic" -eq 1 ]]; then
+    echo ">>> 图像视频传输已启用（话题由 --video-topic 指定）"
+  elif [[ -n "${rig//[[:space:]]/}" ]]; then
+    echo ">>> 标定 RGB-D 立体合成已启用: rig=$rig（不发布合成图像话题）"
+  elif [[ -n "$left" ]]; then
     if [[ -n "$right" ]]; then
       echo ">>> 图像视频传输已启用: 左眼=$left 右眼=$right（双目沉浸式全景）"
     else

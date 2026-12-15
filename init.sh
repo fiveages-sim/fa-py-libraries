@@ -35,7 +35,7 @@ print_usage() {
   echo "  配置见 .fa-env.toml；个人覆盖: .fa-env.local.toml；临时: FA_ENV_BACKEND=uv"
   echo
   echo "子模块（见 .gitmodules）:"
-  echo "  ros2_robot_interface  ros2-viser  vr_pose_publisher  xr_hand_retarget"
+  echo "  ros2_robot_interface  ros2-viser  vr_pose_publisher  xr_hand_retarget  ros2_stereo_view_synthesis"
   echo
   echo "不带参数时进入交互菜单。"
   echo "未指定版本时默认使用 Python $DEFAULT_PYTHON_VERSION。"
@@ -225,13 +225,14 @@ install_projects() {
   local viser_dir="$ROOT_DIR/ros2-viser"
   local vr_dir="$ROOT_DIR/vr_pose_publisher"
   local hand_dir="$ROOT_DIR/xr_hand_retarget"
+  local stereo_dir="$ROOT_DIR/ros2_stereo_view_synthesis"
 
   fa_env_load_config "$ROOT_DIR"
   if [[ -n "$INSTALL_BACKEND_OVERRIDE" ]]; then
     FA_ENV_BACKEND="$INSTALL_BACKEND_OVERRIDE"
   fi
 
-  for project_dir in "$interface_dir" "$viser_dir" "$vr_dir" "$hand_dir"; do
+  for project_dir in "$interface_dir" "$viser_dir" "$vr_dir" "$hand_dir" "$stereo_dir"; do
     if [[ ! -d "$project_dir" ]]; then
       echo "未找到目录: $project_dir"
       echo "请先执行子模块初始化。"
@@ -239,11 +240,11 @@ install_projects() {
     fi
   done
 
-  echo ">>> 使用 backend=$FA_ENV_BACKEND，依次安装 interface -> viser -> vr -> hand"
+  echo ">>> 使用 backend=$FA_ENV_BACKEND，依次安装 interface -> viser -> vr -> hand -> stereo"
   (
     set +u
     fa_env_activate "$ROOT_DIR"
-    fa_env_install_editable_projects "$interface_dir" "$viser_dir" "$vr_dir" "$hand_dir"
+    fa_env_install_editable_projects "$interface_dir" "$viser_dir" "$vr_dir" "$hand_dir" "$stereo_dir"
   )
 
   if [[ -f "$vr_dir/cert.pem" && -f "$vr_dir/key.pem" ]]; then
