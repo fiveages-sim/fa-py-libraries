@@ -6,6 +6,7 @@
 - `ros2-viser` — 可视化
 - `vr_pose_publisher` — VR 遥操位姿发布（Vuer / XRoboToolkit）
 - `xr_hand_retarget` — 灵巧手映射（XHand1 / Wuji / Linker O6·L6·O7）
+- `ros2_stereo_view_synthesis` — 无 ROS 依赖的标定 RGB-D → 虚拟双眼算法库（由 `vr_pose_publisher` 在视频子进程内调用，不发布合成图像话题）
 
 ## 目录结构
 
@@ -203,6 +204,14 @@ ffplay /tmp/out.h264
 
 完整说明（参数、环境变量、自动搜索规则、布局、排障）见
 [`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
+
+若有一台或多台已标定、深度已注册到彩色图的相机，视频子进程还可以通过
+`XR_STEREO_RIG` 直接调用 `ros2_stereo_view_synthesis`，在内存中生成左右虚拟眼并
+送入现有编码链路；这条路径不发布任何合成图像话题，标定、内参、外参和深度单位
+全部来自显式相机组配置。当前只生成普通透视画面，不做全景、标定或二维修洞，详见
+[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)
+的“6.3 标定 RGB-D 直接合成平面立体”和
+[`ros2_stereo_view_synthesis/README.md`](ros2_stereo_view_synthesis/README.md)。
 
 ### VR 遥操录包 / 回放
 

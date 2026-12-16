@@ -10,3 +10,6 @@
 [submodule "xr_hand_retarget"]
 	path = xr_hand_retarget
 	url = git@github.com:fiveages-sim/xr_hand_retarget.git
+[submodule "ros2_stereo_view_synthesis"]
+	path = ros2_stereo_view_synthesis
+	url = git@github.com:fiveages-sim/ros2_stereo_view_synthesis.git
