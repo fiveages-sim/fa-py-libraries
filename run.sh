@@ -108,6 +108,7 @@ run_vr_launch() {
 }
 
 XRT_PC_SERVICE_SCRIPT="/opt/apps/roboticsservice/runService.sh"
+XRT_ADB_HOOK_SCRIPT="/opt/apps/roboticsservice/xrt_adb_reverse_hook.sh"
 XRT_PC_SERVICE_PROCESS="RoboticsServiceProcess"
 # Linux comm 最长 15 字符，RoboticsServiceProcess 会被截成 RoboticsService。
 XRT_PC_SERVICE_COMM="RoboticsService"
@@ -120,6 +121,25 @@ xrt_pc_service_running() {
   pgrep -x "$XRT_PC_SERVICE_COMM" >/dev/null 2>&1
 }
 
+ensure_xrt_adb_reverse() {
+  if [[ -x "$XRT_ADB_HOOK_SCRIPT" ]]; then
+    "$XRT_ADB_HOOK_SCRIPT" --once >/dev/null 2>&1 || true
+    nohup "$XRT_ADB_HOOK_SCRIPT" >/dev/null 2>&1 &
+  fi
+}
+
+stop_xrt_adb_watcher() {
+  local pidfile="${XRT_ADB_REVERSE_PID:-/tmp/xrt-adb-reverse-${UID:-$(id -u)}.pid}"
+  local wpid=""
+  [[ -f "$pidfile" ]] || return 0
+  wpid="$(cat "$pidfile" 2>/dev/null || true)"
+  if [[ -n "$wpid" ]] && kill -0 "$wpid" 2>/dev/null \
+    && ps -p "$wpid" -o args= 2>/dev/null | grep -q 'xrt_adb_reverse_hook.sh'; then
+    kill "$wpid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile" 2>/dev/null || true
+}
+
 run_xrt_pc_service() {
   local pids
   if [[ ! -x "$XRT_PC_SERVICE_SCRIPT" ]]; then
@@ -129,6 +149,7 @@ run_xrt_pc_service() {
   fi
   pids="$(xrt_pc_service_pids | tr '\n' ' ')"
   if [[ -n "${pids// }" ]]; then
+    ensure_xrt_adb_reverse
     echo ">>> XRoboToolkit PC Service 已在运行（pid: $pids）"
     echo ">>> 接下来可运行: ./run.sh vr-xrt"
     return 0
@@ -156,6 +177,7 @@ stop_xrt_pc_service() {
   local pids
   pids="$(xrt_pc_service_pids | tr '\n' ' ')"
   if [[ -z "${pids// }" ]]; then
+    stop_xrt_adb_watcher
     echo ">>> XRoboToolkit PC Service 未在运行"
     return 0
   fi
@@ -165,6 +187,7 @@ stop_xrt_pc_service() {
   local i
   for i in 1 2 3 4 5 6 7 8 9 10; do
     if ! xrt_pc_service_running; then
+      stop_xrt_adb_watcher
       echo ">>> 已关闭"
       return 0
     fi
@@ -181,6 +204,7 @@ stop_xrt_pc_service() {
     echo ">>> 未能关闭，请手动检查: pgrep -a $XRT_PC_SERVICE_COMM"
     exit 1
   fi
+  stop_xrt_adb_watcher
   echo ">>> 已强制关闭"
 }
 
