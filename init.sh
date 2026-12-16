@@ -16,7 +16,8 @@ PYTHON_VERSION="${PYTHON_VERSION:-}"
 
 print_usage() {
   echo "用法: $0 [submodules|update-submodules-main|env [python版本]|install [--conda|--uv]|"
-  echo "      install-xrobotoolkit [--conda|--uv]|install-xrobotoolkit-pc-service|"
+  echo "      install-xrobotoolkit [--conda|--uv|--force|--no-usb-helper]|"
+  echo "      install-xrobotoolkit-pc-service [--force|--no-usb-helper]|"
   echo "      set-backend conda|uv|install-uv|install-miniconda|"
   echo "      pypi-mirror|uv-mirror|ros2-workspace [--all]|all [python版本]]"
   echo
@@ -24,7 +25,7 @@ print_usage() {
   echo "  env            按 .fa-env.toml 的 backend 创建环境"
   echo "  install        按 .fa-env.toml 的 backend 安装；可用 --conda / --uv 临时指定"
   echo "  install-xrobotoolkit-pc-service  安装官方 PC Service deb（默认挂钩 USB reverse；可用 --no-usb-helper）"
-  echo "  install-xrobotoolkit  安装 PC Service（若未装）+ PyPI xrobotoolkit-sdk>=1.1.0"
+  echo "  install-xrobotoolkit  安装 PC Service（若未装）+ PyPI xrobotoolkit-sdk>=1.1.0（透传 --force/--no-usb-helper）"
   echo "  set-backend    修改 .fa-env.toml 中 backend（run.sh 读取）"
   echo "  install-uv     安装 uv 包管理器（https://astral.sh/uv/）"
   echo "  install-miniconda  安装 Miniconda 到 ~/miniconda3 并关闭 base 自动激活"
@@ -284,10 +285,13 @@ xrobotoolkit_pc_service_installed() {
 # Best-effort; Wi-Fi / Pico 4UE unaffected unless the app uses loopback.
 install_xrobotoolkit_usb_helper() {
   local vr_dir="$ROOT_DIR/vr_pose_publisher"
+  local find_adb_script="$vr_dir/scripts/find_adb.sh"
   local pcs_dir="/opt/apps/roboticsservice"
   local hook="$pcs_dir/xrt_adb_reverse_hook.sh"
+  local installed_find_adb="$pcs_dir/find_adb.sh"
   local skip="${XRT_NO_USB_HELPER:-0}"
   local f marker="# XRT_ADB_REVERSE_HOOK"
+  local adb_bin=""
 
   if [[ "$skip" == "1" ]]; then
     echo ">>> 跳过 USB/adb reverse 辅助（XRT_NO_USB_HELPER=1）。"
@@ -296,19 +300,38 @@ install_xrobotoolkit_usb_helper() {
 
   echo ">>> 安装 USB/adb reverse 辅助（随 PC Service 启动；Wi‑Fi / 4UE 可忽略）"
 
-  if ! command -v adb >/dev/null 2>&1; then
+  if [[ -f "$find_adb_script" ]]; then
+    chmod +x "$find_adb_script" 2>/dev/null || true
+    adb_bin="$("$find_adb_script" 2>/dev/null || true)"
+  fi
+  if [[ -z "$adb_bin" ]]; then
+    adb_bin="$(command -v adb 2>/dev/null || true)"
+  fi
+
+  if [[ -z "$adb_bin" ]]; then
     echo ">>> 未检测到 adb，尝试: sudo apt-get install -y android-tools-adb"
     if ! sudo apt-get install -y android-tools-adb; then
       echo ">>> 警告: adb 安装失败；有线 Prefer USB 将不可用，直至手动安装 android-tools-adb。"
       return 0
     fi
+    if [[ -f "$find_adb_script" ]]; then
+      adb_bin="$("$find_adb_script" 2>/dev/null || true)"
+    else
+      adb_bin="$(command -v adb 2>/dev/null || true)"
+    fi
+    echo ">>> 已安装 adb: ${adb_bin:-adb}"
   else
-    echo ">>> 已有 adb: $(command -v adb)"
+    echo ">>> 已有 adb: $adb_bin"
   fi
 
   if [[ ! -d "$pcs_dir" ]]; then
     echo ">>> 未找到 $pcs_dir，跳过 hook（请先安装 PC Service deb）。"
     return 0
+  fi
+
+  if [[ -f "$find_adb_script" ]]; then
+    sudo cp "$find_adb_script" "$installed_find_adb"
+    sudo chmod +x "$installed_find_adb"
   fi
 
   # USB tunnels helper: --once applies now; default watches (survives replug).
@@ -320,6 +343,8 @@ install_xrobotoolkit_usb_helper() {
 #   reverse 13579  camera commands
 #   forward 12345  H.264 video
 set -u
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FIND_ADB="$HOOK_DIR/find_adb.sh"
 SERIAL="${XRT_ADB_SERIAL:-}"
 # Per-uid paths: a root-owned /tmp/xrt-adb-reverse.log would block fiveages
 # redirects and skip the adb commands entirely.
@@ -332,9 +357,17 @@ ONCE=0
 
 log() { echo "$(date -Is) $*" >>"$LOG" 2>/dev/null || true; }
 
+resolve_adb() {
+  if [[ -x "$FIND_ADB" ]]; then
+    "$FIND_ADB" 2>/dev/null && return 0
+  fi
+  command -v adb 2>/dev/null
+}
+
 pick_serial() {
+  local adb_bin="$1"
   local devs d
-  mapfile -t devs < <(adb devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
+  mapfile -t devs < <("$adb_bin" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}')
   if [[ -n "$SERIAL" ]]; then
     for d in "${devs[@]:-}"; do [[ "$d" == "$SERIAL" ]] && { echo "$d"; return 0; }; done
     return 1
@@ -347,21 +380,22 @@ pick_serial() {
 }
 
 apply_tunnels() {
-  local target
-  if ! command -v adb >/dev/null 2>&1; then
+  local adb_bin target
+  adb_bin="$(resolve_adb || true)"
+  if [[ -z "$adb_bin" ]]; then
     log "adb missing"
     return 1
   fi
-  if ! target="$(pick_serial)"; then
+  if ! target="$(pick_serial "$adb_bin")"; then
     log "no single authorized adb device (set XRT_ADB_SERIAL if multiple)"
     return 1
   fi
   # Idempotent: existing reverse is OK (adb may print "Address already in use").
   # Never bind stdout to a possibly-unwritable log — that would skip adb entirely.
-  adb -s "$target" reverse tcp:63901 tcp:63901 >/dev/null 2>&1 || true
-  adb -s "$target" reverse tcp:13579 tcp:13579 >/dev/null 2>&1 || true
-  adb -s "$target" forward tcp:12345 tcp:12345 >/dev/null 2>&1 || true
-  if adb -s "$target" reverse --list 2>/dev/null | grep -q 'tcp:63901'; then
+  "$adb_bin" -s "$target" reverse tcp:63901 tcp:63901 >/dev/null 2>&1 || true
+  "$adb_bin" -s "$target" reverse tcp:13579 tcp:13579 >/dev/null 2>&1 || true
+  "$adb_bin" -s "$target" forward tcp:12345 tcp:12345 >/dev/null 2>&1 || true
+  if "$adb_bin" -s "$target" reverse --list 2>/dev/null | grep -q 'tcp:63901'; then
     log "ok serial=$target reverse=63901,13579 forward=12345"
     return 0
   fi
@@ -597,14 +631,11 @@ install_xrobotoolkit() {
   local pcs_args=()
   local arg
 
-  fa_env_load_config "$ROOT_DIR"
-  if [[ -n "$INSTALL_BACKEND_OVERRIDE" ]]; then
-    FA_ENV_BACKEND="$INSTALL_BACKEND_OVERRIDE"
-  fi
-
+  INSTALL_BACKEND_OVERRIDE=""
   for arg in "$@"; do
     case "$arg" in
-      --conda|--uv) ;; # handled by caller / INSTALL_BACKEND_OVERRIDE
+      --conda) INSTALL_BACKEND_OVERRIDE="conda" ;;
+      --uv) INSTALL_BACKEND_OVERRIDE="uv" ;;
       --force|--no-usb-helper) pcs_args+=("$arg") ;;
       *)
         echo "未知参数: $arg（支持 --conda/--uv/--force/--no-usb-helper）"
@@ -612,6 +643,11 @@ install_xrobotoolkit() {
         ;;
     esac
   done
+
+  fa_env_load_config "$ROOT_DIR"
+  if [[ -n "$INSTALL_BACKEND_OVERRIDE" ]]; then
+    FA_ENV_BACKEND="$INSTALL_BACKEND_OVERRIDE"
+  fi
 
   if [[ ! -d "$vr_dir" ]]; then
     echo "未找到目录: $vr_dir"
@@ -922,8 +958,7 @@ main() {
       install_projects
       ;;
     install-xrobotoolkit)
-      parse_install_backend_args "$@"
-      install_xrobotoolkit
+      install_xrobotoolkit "$@"
       ;;
     install-xrobotoolkit-pc-service)
       install_xrobotoolkit_pc_service "$@"
