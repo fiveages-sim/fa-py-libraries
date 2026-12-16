@@ -6,6 +6,7 @@
 - `ros2-viser` — 可视化
 - `vr_pose_publisher` — VR 遥操位姿发布（Vuer / XRoboToolkit）
 - `xr_hand_retarget` — 灵巧手映射（XHand1 / Wuji / Linker O6·L6·O7）
+- `ros2_stereo_view_synthesis` — 无 ROS 依赖的标定 RGB-D → 虚拟双眼算法库（由 `vr_pose_publisher` 在视频子进程内调用，不发布合成图像话题）
 
 ## 目录结构
 
@@ -138,6 +139,80 @@ command:
 | 末端 | 位姿 + 夹爪（扳机） | 位姿 + 夹爪 | 位姿 + 灵巧手 `q_des` |
 | 发布话题 | `/teleop/*` | `/teleop/*`（相同契约） | 同左 + 手命令 |
 
+#### 体感追踪器（可选，仅 `vr-xrt`）
+
+用 Pico 体感追踪器（Tracker Independent Tracking）时：
+
+1. 在头显内完成追踪器**配对与校准**；
+2. 打开 XRoboToolkit App 控制面板，**开启 Motion / Tracker 追踪开关**（未开启时 SDK 数据里不含
+   `Motion` 字段，节点不会发布对应话题）；
+3. 启动 `./run.sh vr-xrt` 后，追踪器数据一到话题就按序列号**自动注册并出现**（最多 3 个，
+   无需任何开关；运行中随时在头显里开关追踪都会实时反映）：
+
+```bash
+ros2 topic list | grep '/teleop/tracker_'
+ros2 topic echo /teleop/tracker_<SN>_pose
+```
+
+某个追踪器连续 **5 秒**无数据时，节点会自动销毁其话题；重新开启追踪后自动恢复。
+
+位姿与头显/手柄处于同一世界坐标系（`geometry_msgs/Pose`，单位米）；详细契约见
+`vr_pose_publisher/docs/PROTOCOL_CN.md` 的「体感追踪器位姿话题」一节。
+
+#### 将 ROS 图像接入头显画面（可选，仅 `vr-xrt`）
+
+把任意 ROS2 图像话题（仿真相机、RealSense 等）实时显示到头显 **XRoboToolkit App →
+Remote Vision** 面板。基于官方 `XRoboToolkit-Orin-Video-Sender` 的 H.264 TCP 协议，
+单目画面会自动复制成左右两半以复用内置的 ZEDMINI 立体视频源（无需改头显配置）。
+
+```bash
+# 安装编码依赖（PyAV，自带 ffmpeg/libx264）
+./init.sh install-video
+
+# 视频传输只能通过命令行显式启用：交互菜单不会询问，未设置时只跑姿态遥操
+XR_IMAGE_TOPIC=auto ./run.sh vr-xrt                # 自动搜索 RGB 话题
+XR_IMAGE_TOPIC=/head_camera/rgb ./run.sh vr-xrt    # 直接指定话题
+XR_IMAGE_TOPIC= ./run.sh vr-xrt                    # 留空 = 不启用
+
+# 双目沉浸式全景：再给一路右眼话题（两路可同名做伪立体）
+XR_IMAGE_TOPIC=/cam/left XR_IMAGE_TOPIC_RIGHT=/cam/right ./run.sh vr-xrt
+XR_IMAGE_TOPIC=auto XR_IMAGE_TOPIC_RIGHT=auto ./run.sh vr-xrt
+
+# 不确定话题名时，先列出候选（编号仅用于人工查看，启动时直接写话题名）
+python vr_pose_publisher/launch_xrobotoolkit.py --list-image-topics
+```
+
+也可把节点参数直接透传：`./run.sh vr-xrt wrist --video-topic /head_camera/rgb`
+（`--video-topic-right` 开启双目，`--no-video` 强制关闭）。
+
+图像桥由 `XRTargetNode` 拉起的**独立子进程**承载，图像订阅、H.264 编码、TCP
+推流全在子进程内完成：视频链路的崩溃或卡顿不会影响 `/teleop/*` 姿态发布，
+反之姿态遥操也不会被编码拖累。详见
+[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
+
+头显端：XRoboToolkit App → **Remote Vision** → 视频源选 **ZEDMINI** → **Listen** →
+输入 PC 的 IP → **Confirm**。双目沉浸式全景则改选 **PANORAMA_SBS_2560x640**
+（或 `PANORAMA_TOP_BOTTOM_1280x1280` / `PANORAMA_MONO_1280x640`）；头显版本过低时
+会报错并自动回退为平面左右分屏。
+
+无头显时可用模拟客户端验证：
+
+```bash
+python vr_pose_publisher/tests/fake_headset_client.py --port 13579 --frames 60 --save /tmp/out.h264
+ffplay /tmp/out.h264
+```
+
+完整说明（参数、环境变量、自动搜索规则、布局、排障）见
+[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
+
+若有一台或多台已标定、深度已注册到彩色图的相机，视频子进程还可以通过
+`XR_STEREO_RIG` 直接调用 `ros2_stereo_view_synthesis`，在内存中生成左右虚拟眼并
+送入现有编码链路；这条路径不发布任何合成图像话题，标定、内参、外参和深度单位
+全部来自显式相机组配置。当前只生成普通透视画面，不做全景、标定或二维修洞，详见
+[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)
+的“6.3 标定 RGB-D 直接合成平面立体”和
+[`ros2_stereo_view_synthesis/README.md`](ros2_stereo_view_synthesis/README.md)。
+
 ### VR 遥操录包 / 回放
 
 将 VR 发布的 `/teleop/*` 话题录制为 ros2 bag，之后可离线回放以模拟 VR 输入。底层脚本为 `scripts/vr-bag.sh`，推荐通过 `run.sh` 调用。
@@ -157,6 +232,8 @@ command:
 操作：输入会话名（可选）→ Enter 开始 → 遥操 → 再 Enter 停止。bag 默认在 `xr_bags/`（可用 `XR_BAG_DIR` 覆盖）。
 
 录制话题：`/teleop/head_pose`、`/teleop/left_ee_pose`、`/teleop/right_ee_pose`、`/teleop/controller_state`、`/teleop/thumbstick_axes`、`/teleop/trigger_values`
+
+体感追踪器话题（`/teleop/tracker_<SN>_pose`）名字带序列号，**录制时会按当前 ROS 图自动追加**；回放「核心范围」时也会自动带上该 bag 里实际录到的追踪器话题。未开启追踪器时不会追加，不影响原有流程。
 
 **回放 / 清理**
 
