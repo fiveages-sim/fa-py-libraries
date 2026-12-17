@@ -316,26 +316,20 @@ fa_env_is_ros_system_package() {
 # 从 pyproject.toml 列出可经 PyPI/uv 安装的依赖（排除 ROS 系统包）
 fa_env_pyproject_pypi_deps() {
   local pyproject="$1"
-  local line pkg
+  local dep pkg
 
   [[ -f "$pyproject" ]] || return 0
 
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="$(echo "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*,$//;s/^"//;s/"$//')"
-    [[ -z "$line" || "$line" == "["* || "$line" == "]"* ]] && continue
-    pkg="${line%%[<>=!~;]*}"
-    pkg="$(echo "$pkg" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  while IFS= read -r dep || [[ -n "$dep" ]]; do
+    pkg="${dep%%[<>=!~;[:space:]]*}"
     [[ -z "$pkg" ]] && continue
-    if fa_env_is_ros_system_package "$pkg"; then
-      continue
-    fi
-    echo "$line"
+    fa_env_is_ros_system_package "$pkg" && continue
+    echo "$dep"
   done < <(
-    awk '
-      /^dependencies = \[/ { in_deps=1; next }
-      in_deps && /^\]/ { in_deps=0; next }
-      in_deps { print }
-    ' "$pyproject"
+    python3 -c 'import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    for dep in tomllib.load(f).get("project", {}).get("dependencies", []):
+        print(dep)' "$pyproject"
   )
 }
 
