@@ -61,7 +61,17 @@ def test_run_sh_help_is_the_only_command_documentation():
 
 def test_run_sh_usage_lists_core_entry_points():
     commands = _run_sh_subcommands()
-    expected = {"viser", "vr", "vr-hand", "vr-xrt", "record", "playback", "versions"}
+    expected = {
+        "viser",
+        "vr",
+        "vr-hand",
+        "vr-xrt",
+        "vr-video",
+        "vr-panorama",
+        "record",
+        "playback",
+        "versions",
+    }
     missing = expected - commands
     assert not missing, f"run.sh usage() lost documented entry points: {sorted(missing)}"
 

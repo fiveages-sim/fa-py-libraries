@@ -52,10 +52,12 @@ usage() {
   echo "                           wrist=光学腕 6DoF 控臂；可选手型（含无手）"
   echo "                           例: ./run.sh vr-xrt wrist"
   echo "                               ./run.sh vr-xrt wrist --no-hands   # 仅腕，不启灵巧手"
-  echo "                           图像视频传输仅限命令行显式启用（交互菜单不询问），如:"
-  echo "                             XR_IMAGE_TOPIC=auto ./run.sh vr-xrt wrist"
-  echo "                             XR_STEREO_RIG=configs/local_stereo_rig.yaml ./run.sh vr-xrt wrist"
-  echo "                             依赖: ./init.sh install-video"
+  echo "  vr-video [选项]          独立视频推流服务（ROS 图像/标定相机组 → 头显 Remote Vision）"
+  echo "                           与 vr-xrt 完全独立，可同时运行；例:"
+  echo "                             ./run.sh vr-video --topic /head_camera/rgb"
+  echo "                             ./run.sh vr-video --rig configs/local_stereo_rig.yaml"
+  echo "                             ./run.sh vr-video --list-topics"
+  echo "                           依赖: ./init.sh install-video"
   echo "  vr-xrt-service [start]   启动 XRoboToolkit PC Service（runService.sh）"
   echo "  vr-xrt-service stop      关闭 XRoboToolkit PC Service"
   echo "  vr-update                临时发右摇杆 UPDATE（controller_state=4；非 OCS2 无效）"
@@ -63,6 +65,9 @@ usage() {
   echo "  vr-record [--name 名称]  录制 /teleop/* 话题到 ros2 bag"
   echo "  vr-playback [选项]       回放 bag（可选 --file --rate --count）"
   echo "  vr-bag-clean [选项]      清理已录制的 bag"
+  echo "  vr-panorama [选项]       无头显合成预览：按标定相机组渲染左右眼 PNG"
+  echo "                           默认读取 configs/sim_wce3_panorama.yaml"
+  echo "                           可选 --rig --size WxH --projection --frames --out"
   echo
   echo "机器人关节录放:"
   echo "  record                   启动 interface 关节快照录制 (JSON)"
@@ -207,6 +212,22 @@ run_viser_launch() {
 # VR 遥操发布 — vr_pose_publisher
 # =============================================================================
 
+run_vr_panorama() {
+  ensure_ros_env
+  (
+    cd "$ROOT_DIR"
+    python -P -m stereo_view_synthesis.video.preview "$@"
+  )
+}
+
+run_vr_video() {
+  ensure_ros_env
+  (
+    cd "$ROOT_DIR"
+    python -P -m stereo_view_synthesis.video.bridge "$@"
+  )
+}
+
 run_vr_launch() {
   local script_path="$ROOT_DIR/vr_pose_publisher/launch.py"
   if [[ ! -f "$script_path" ]]; then
@@ -219,69 +240,32 @@ run_vr_launch() {
 }
 
 # -----------------------------------------------------------------------------
-# ROS 图像 → 头显 Remote Vision（XRoboToolkit）
+# 视频传输 / 全景合成（ros2_stereo_view_synthesis 的独立服务）
 # -----------------------------------------------------------------------------
-# 图像推流已整合进 vr-xrt（XRTargetNode 拉起的独立视频子进程），不再有独立入口。
-# 视频传输只能通过命令行显式启用（交互菜单不询问，也不会自动开启）：
-#
-#   XR_IMAGE_TOPIC=auto ./run.sh vr-xrt wrist
-#   XR_IMAGE_TOPIC=/cam/left XR_IMAGE_TOPIC_RIGHT=/cam/right ./run.sh vr-xrt
-#   ./run.sh vr-xrt wrist --video-topic /head_camera/rgb
-#
-# 未显式指定时视频桥不启动，vr-xrt 只跑姿态遥操。
-
-# 命令行是否显式请求视频传输（环境变量或透传给节点的 --video-topic）。
-vr_video_requested() {
+# 视频传输已迁至独立服务，不再属于 vr-xrt；旧参数/环境变量给出迁移提示。
+vr_video_legacy_guard() {
   local arg value
-  # --no-video 显式关闭，优先级最高
   for arg in "$@"; do
-    [[ "$arg" == "--no-video" ]] && return 1
+    case "$arg" in
+      --video-topic|--video-topic=*|--video-topic-right|--video-topic-right=*|\
+      --video-stereo-rig|--video-stereo-rig=*|--video-host|--video-host=*|\
+      --video-port|--video-port=*|--video-layout|--video-layout=*|\
+      --video-eye-fit|--video-eye-fit=*|--video-panorama|--video-panorama=*|\
+      --video-codec|--video-codec=*|--video-fps|--video-fps=*|\
+      --video-bitrate|--video-bitrate=*|--no-video|--list-image-topics)
+        echo ">>> 视频传输已独立为 ./run.sh vr-video（与 vr-xrt 互不依赖）"
+        echo ">>> vr-xrt 不再接受 --video-* / --list-image-topics 参数"
+        exit 1
+        ;;
+    esac
   done
-  # 与节点侧一致：空串 / 纯空白都视作未设置
   value="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
-  [[ -n "${value//[[:space:]]/}" ]] && return 0
-  value="${XR_STEREO_RIG:-${VR_STEREO_RIG:-}}"
-  [[ -n "${value//[[:space:]]/}" ]] && return 0
-  for arg in "$@"; do
-    case "$arg" in
-      --video-topic|--video-topic=*|--video-stereo-rig|--video-stereo-rig=*) return 0 ;;
-    esac
-  done
-  return 1
-}
-
-# 命令行启用视频传输时打印左/右眼话题并检查编码依赖；不提示、不读取输入。
-announce_vr_video_topic() {
-  vr_video_requested "$@" || return 0
-  local left="${XR_IMAGE_TOPIC:-${VR_IMAGE_TOPIC:-}}"
-  local right="${XR_IMAGE_TOPIC_RIGHT:-${VR_IMAGE_TOPIC_RIGHT:-}}"
-  local rig="${XR_STEREO_RIG:-${VR_STEREO_RIG:-}}"
-  local arg cli_topic=0 cli_rig=0
-  # 命令行优先级与节点侧一致：显式参数覆盖环境变量。
-  for arg in "$@"; do
-    case "$arg" in
-      --video-topic|--video-topic=*) cli_topic=1 ;;
-      --video-stereo-rig|--video-stereo-rig=*) cli_rig=1 ;;
-    esac
-  done
-  if [[ "$cli_rig" -eq 1 ]]; then
-    echo ">>> 标定 RGB-D 立体合成已启用（rig 由命令行指定；不发布合成图像话题）"
-  elif [[ "$cli_topic" -eq 1 ]]; then
-    echo ">>> 图像视频传输已启用（话题由 --video-topic 指定）"
-  elif [[ -n "${rig//[[:space:]]/}" ]]; then
-    echo ">>> 标定 RGB-D 立体合成已启用: rig=$rig（不发布合成图像话题）"
-  elif [[ -n "$left" ]]; then
-    if [[ -n "$right" ]]; then
-      echo ">>> 图像视频传输已启用: 左眼=$left 右眼=$right（双目沉浸式全景）"
-    else
-      echo ">>> 图像视频传输已启用: 话题=$left"
-    fi
-  else
-    echo ">>> 图像视频传输已启用（话题由 --video-topic 指定）"
+  if [[ -n "${value//[[:space:]]/}" ]]; then
+    echo ">>> 检测到 XR_IMAGE_TOPIC：vr-xrt 不再启动视频，请另开终端运行 ./run.sh vr-video"
   fi
-  if ! python -c "import av" >/dev/null 2>&1; then
-    echo ">>> ⚠️  未检测到 PyAV（图像编码依赖），视频传输将无法推流"
-    echo ">>>     请先运行: ./init.sh install-video"
+  value="${XR_STEREO_RIG:-${VR_STEREO_RIG:-}}"
+  if [[ -n "${value//[[:space:]]/}" ]]; then
+    echo ">>> 检测到 XR_STEREO_RIG：vr-xrt 不再启动视频，请另开终端运行 ./run.sh vr-video --rig ..."
   fi
 }
 
@@ -409,6 +393,7 @@ run_vr_xrt_launch() {
     exit 1
   fi
   ensure_ros_env
+  vr_video_legacy_guard "$@"
   if ! python -c "import xrobotoolkit_sdk" >/dev/null 2>&1; then
     echo "未检测到 xrobotoolkit_sdk。"
     echo "请先运行: ./init.sh install-xrobotoolkit"
@@ -420,9 +405,6 @@ run_vr_xrt_launch() {
     echo ">>> 可先运行: ./run.sh vr-xrt-service"
     echo ">>> 或从应用菜单打开 XRoboToolkit-PC-Service"
   fi
-
-  # 视频传输只能在命令行显式启用：这里只提示状态并检查依赖，不询问用户。
-  announce_vr_video_topic "$@"
 
   if [[ $# -eq 0 ]]; then
     echo ">>> 启动 vr pose launch (XRoboToolkit)"
@@ -848,6 +830,12 @@ main() {
       ;;
     vr-bag-clean)
       run_vr_bag_clean "${@:2}"
+      ;;
+    vr-panorama)
+      run_vr_panorama "${@:2}"
+      ;;
+    vr-video)
+      run_vr_video "${@:2}"
       ;;
     record)
       run_interface_record

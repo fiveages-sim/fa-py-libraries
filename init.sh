@@ -26,7 +26,7 @@ print_usage() {
   echo "  install        按 .fa-env.toml 的 backend 安装；可用 --conda / --uv 临时指定"
   echo "  install-xrobotoolkit-pc-service  安装官方 PC Service deb（默认挂钩 USB reverse；可用 --no-usb-helper）"
   echo "  install-xrobotoolkit  安装 PC Service（若未装）+ PyPI xrobotoolkit-sdk>=1.1.0（透传 --force/--no-usb-helper）"
-  echo "  install-video  安装 ROS→VR 图像桥依赖 PyAV 与标定合成的 GPU 后端 moderngl（可选）"
+  echo "  install-video  安装独立视频/全景合成的 PyAV、PyYAML、Pillow、moderngl 与 OpenCV 依赖（可选）"
   echo "  set-backend    修改 .fa-env.toml 中 backend（run.sh 读取）"
   echo "  install-uv     安装 uv 包管理器（https://astral.sh/uv/）"
   echo "  install-miniconda  安装 Miniconda 到 ~/miniconda3 并关闭 base 自动激活"
@@ -676,38 +676,35 @@ install_xrobotoolkit() {
 
 # ROS 图像 → PICO XRoboToolkit App（Remote Vision）视频桥的编码依赖。
 install_ros_image_deps() {
-  local vr_dir="$ROOT_DIR/vr_pose_publisher"
   local stereo_dir="$ROOT_DIR/ros2_stereo_view_synthesis"
-  local req="av>=12.0.0"
 
   fa_env_load_config "$ROOT_DIR"
   if [[ -n "$INSTALL_BACKEND_OVERRIDE" ]]; then
     FA_ENV_BACKEND="$INSTALL_BACKEND_OVERRIDE"
   fi
 
-  if [[ ! -d "$vr_dir" || ! -d "$stereo_dir" ]]; then
-    echo "未找到目录: $vr_dir 或 $stereo_dir"
+  if [[ ! -d "$stereo_dir" ]]; then
+    echo "未找到目录: $stereo_dir"
     echo "请先执行子模块初始化与 ./init.sh install。"
     exit 1
   fi
 
-  echo ">>> 安装 ROS→VR 图像桥依赖 PyAV（自带 ffmpeg/libx264）与标定合成 GPU 后端 moderngl，backend=$FA_ENV_BACKEND"
+  echo ">>> 安装独立视频/全景合成依赖 PyAV（自带 ffmpeg/libx264）、PyYAML、Pillow、GPU 后端 moderngl 与 OpenCV，backend=$FA_ENV_BACKEND"
   (
     set +u
     fa_env_activate "$ROOT_DIR"
     if [[ "$FA_ENV_BACKEND" == "uv" ]]; then
-      uv pip install "$req" "moderngl>=5.10" "glcontext>=3"
-      uv pip install -e "$stereo_dir[gpu]"
+      uv pip install -e "$stereo_dir[gpu,stereo,video]"
     else
-      python -m pip install "$req" "moderngl>=5.10" "glcontext>=3"
-      python -m pip install -e "$stereo_dir[gpu]"
+      python -m pip install -e "$stereo_dir[gpu,stereo,video]"
     fi
   )
-  echo ">>> 完成。视频传输仅限命令行显式启用（交互菜单不询问）："
-  echo "    XR_IMAGE_TOPIC=auto ./run.sh vr-xrt              自动搜索 RGB 话题"
-  echo "    XR_IMAGE_TOPIC=/head_camera/rgb ./run.sh vr-xrt  直接指定话题"
-  echo "    双目：XR_IMAGE_TOPIC_RIGHT=/右眼话题 ./run.sh vr-xrt"
-  echo "    标定 RGB-D 合成：XR_STEREO_RIG=configs/local_stereo_rig.yaml ./run.sh vr-xrt"
+  echo ">>> 完成。视频服务是独立进程，与姿态遥操互不依赖："
+  echo "    ./run.sh vr-video --topic auto                  自动搜索 RGB 话题"
+  echo "    ./run.sh vr-video --topic /head_camera/rgb      直接指定话题"
+  echo "    ./run.sh vr-video --topic /左眼 --topic-right /右眼   双目沉浸式全景"
+  echo "    ./run.sh vr-video --rig configs/local_stereo_rig.yaml  标定相机合成（RGB-D / 双目）"
+  echo "    ./run.sh vr-panorama                            无头显合成预览"
   echo "    无可用 GPU/EGL 时自动回退 CPU 参考渲染器"
 }
 

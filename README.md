@@ -6,7 +6,7 @@
 - `ros2-viser` — 可视化
 - `vr_pose_publisher` — VR 遥操位姿发布（Vuer / XRoboToolkit）
 - `xr_hand_retarget` — 灵巧手映射（XHand1 / Wuji / Linker O6·L6·O7）
-- `ros2_stereo_view_synthesis` — 无 ROS 依赖的标定 RGB-D → 虚拟双眼算法库（CPU 参考 + OpenGL GPU 后端，支持透视/等距柱状；由 `vr_pose_publisher` 在视频子进程内调用，不发布合成图像话题）
+- `ros2_stereo_view_synthesis` — 无 ROS 依赖的标定多源（RGB-D / 双目）→ 虚拟双眼算法库（CPU 参考 + OpenGL GPU 后端，支持透视/等距柱状），另有可选视频/ROS 集成：`vr-video` 独立推流服务与 `vr-panorama` 无头显预览
 
 ## 目录结构
 
@@ -159,59 +159,53 @@ ros2 topic echo /teleop/tracker_<SN>_pose
 位姿与头显/手柄处于同一世界坐标系（`geometry_msgs/Pose`，单位米）；详细契约见
 `vr_pose_publisher/docs/PROTOCOL_CN.md` 的「体感追踪器位姿话题」一节。
 
-#### 将 ROS 图像接入头显画面（可选，仅 `vr-xrt`）
+#### 将 ROS 图像/标定相机组接入头显画面（独立 `vr-video` 服务）
 
-把任意 ROS2 图像话题（仿真相机、RealSense 等）实时显示到头显 **XRoboToolkit App →
-Remote Vision** 面板。基于官方 `XRoboToolkit-Orin-Video-Sender` 的 H.264 TCP 协议，
-单目画面会自动复制成左右两半以复用内置的 ZEDMINI 立体视频源（无需改头显配置）。
+把任意 ROS2 图像话题（仿真相机、RealSense 等）或标定相机组实时显示到头显
+**XRoboToolkit App → Remote Vision** 面板。该服务位于 `ros2_stereo_view_synthesis`，
+由 `./run.sh vr-video` 作为**独立进程**启动，与 `vr-xrt` 姿态遥操完全分离：两者可任意顺序、
+可同时运行；视频崩溃或卡顿不会影响 `/teleop/*` 姿态发布，姿态停止后视频仍继续服务。
 
 ```bash
-# 安装编码依赖（PyAV，自带 ffmpeg/libx264）
 ./init.sh install-video
 
-# 视频传输只能通过命令行显式启用：交互菜单不会询问，未设置时只跑姿态遥操
-XR_IMAGE_TOPIC=auto ./run.sh vr-xrt                # 自动搜索 RGB 话题
-XR_IMAGE_TOPIC=/head_camera/rgb ./run.sh vr-xrt    # 直接指定话题
-XR_IMAGE_TOPIC= ./run.sh vr-xrt                    # 留空 = 不启用
-
-# 双目沉浸式全景：再给一路右眼话题（两路可同名做伪立体）
-XR_IMAGE_TOPIC=/cam/left XR_IMAGE_TOPIC_RIGHT=/cam/right ./run.sh vr-xrt
-XR_IMAGE_TOPIC=auto XR_IMAGE_TOPIC_RIGHT=auto ./run.sh vr-xrt
-
-# 不确定话题名时，先列出候选（编号仅用于人工查看，启动时直接写话题名）
-python vr_pose_publisher/launch_xrobotoolkit.py --list-image-topics
+./run.sh vr-video --topic auto                    # 自动搜索 RGB 话题
+./run.sh vr-video --topic /head_camera/rgb        # 直接指定话题
+./run.sh vr-video --topic /cam/left --topic-right /cam/right  # 双目沉浸式全景
+./run.sh vr-video --rig configs/local_stereo_rig.yaml         # 标定相机组合成
+./run.sh vr-video --list-topics                   # 列出候选图像话题后退出
 ```
 
-也可把节点参数直接透传：`./run.sh vr-xrt wrist --video-topic /head_camera/rgb`
-（`--video-topic-right` 开启双目，`--no-video` 强制关闭）。
+`vr-video` 也读取 `XR_IMAGE_TOPIC` / `XR_IMAGE_TOPIC_RIGHT` / `XR_STEREO_RIG` 等环境变量
+（命令行优先）；图像话题与 rig 互斥。双目全景会按头显所选 `PANORAMA_*` 源自动拼接并
+通过 `AUDIO_CONFIG` 声明等距柱状；单目带 `XR_IMAGE_PANORAMA=auto`（默认）时按源宽高比识别。
 
-图像桥由 `XRTargetNode` 拉起的**独立子进程**承载，图像订阅、H.264 编码、TCP
-推流全在子进程内完成：视频链路的崩溃或卡顿不会影响 `/teleop/*` 姿态发布，
-反之姿态遥操也不会被编码拖累。详见
-[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
+标定相机组（RGB-D 与物理双目源可混合，数量不限）在内存中调用
+`stereo_view_synthesis` 生成左右虚拟眼并送入同一编码器，不发布任何合成图像话题；
+标定、内参、外参和深度单位全部来自显式相机组配置，默认由相机标定自动推导透视视场，
+并可按头显协商结果输出等距柱状全景。只做保守小范围填补，不做生成式补洞。
 
 头显端：XRoboToolkit App → **Remote Vision** → 视频源选 **ZEDMINI** → **Listen** →
-输入 PC 的 IP → **Confirm**。双目沉浸式全景则改选 **PANORAMA_SBS_2560x640**
+输入 PC 的 IP → **Confirm**。双目沉浸式全景改选 **PANORAMA_SBS_2560x640**
 （或 `PANORAMA_TOP_BOTTOM_1280x1280` / `PANORAMA_MONO_1280x640`）；头显版本过低时
 会报错并自动回退为平面左右分屏。
 
 无头显时可用模拟客户端验证：
 
 ```bash
-python vr_pose_publisher/tests/fake_headset_client.py --port 13579 --frames 60 --save /tmp/out.h264
+python ros2_stereo_view_synthesis/tests/fake_headset_client.py --port 13579 --frames 60 --save /tmp/out.h264
 ffplay /tmp/out.h264
 ```
 
 完整说明（参数、环境变量、自动搜索规则、布局、排障）见
-[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)。
+[`ros2_stereo_view_synthesis/docs/ROS_IMAGE_TO_VR_CN.md`](ros2_stereo_view_synthesis/docs/ROS_IMAGE_TO_VR_CN.md)。
 
-若有一台或多台已标定、深度已注册到彩色图的相机，视频子进程还可以通过
-`XR_STEREO_RIG` 直接调用 `ros2_stereo_view_synthesis`，在内存中生成左右虚拟眼并
-送入现有编码链路；这条路径不发布任何合成图像话题，标定、内参、外参和深度单位
-全部来自显式相机组配置。默认由相机标定自动推导透视视场，并可按头显协商结果输出等距柱状全景；只做保守小范围填补，不做生成式补洞，详见
-[`vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md`](vr_pose_publisher/docs/ROS_IMAGE_TO_VR_CN.md)
-的“6.3 标定 RGB-D 直接合成（透视 / 等距柱状）”和
-[`ros2_stereo_view_synthesis/README.md`](ros2_stereo_view_synthesis/README.md)。
+没有头显时可用 `./run.sh vr-panorama` 直接保存左右眼 PNG；它复用同一套配置解析、同步
+和渲染器。双目默认仍只产出一份左目 RGB-D；需要保留两只眼各自的画面和几何时，可在
+立体源下设置 `views: both`，并用 `occlusion_fill` 把一致背景深度延续进小遮挡洞。
+设定与仿真采集见 [`configs/sim_wce3_panorama.yaml`](configs/sim_wce3_panorama.yaml)；
+WCE3 仿真需要 FaSim-Isaac 的 `head_camera_test` 场景和 FaSim-Motrix 的头部相机发布入口。
+
 
 ### VR 遥操录包 / 回放
 
